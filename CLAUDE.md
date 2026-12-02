@@ -40,6 +40,7 @@ A self-hosted deployment platform for **websites** and **Docker containers** wit
 - **Users**: a bootstrap admin per server (`siteio agent password` on the box, also set by `agent install`); admins can add other admins (`siteio users add <name> --role admin`), tenant owners and members (`siteio users add|list|remove|reset-password`); `--password` sets a chosen password instead of a generated one. Each user logs in to the admin UI with a password and has its own revocable keys (`siteio users keys|revoke-key`); the god key, tenant keys and share codes are unchanged
 - **Server stats**: the agent samples CPU, memory, disk and load of its host once a minute and keeps 7 days in `<dataDir>/host-stats.jsonl`; admins read them with `GET /stats?range=1h|24h|7d` and on the admin UI's Server page
 - **Automatic HTTPS**: Traefik handles Let's Encrypt certificates
+- **Large deploys**: a site archive over 32 MB is uploaded in parts and reassembled by the agent (`POST /sites/:name/uploads`, `PUT /sites/:name/uploads/:id/parts/:n`, `POST /sites/:name/uploads/:id/deploy`; transparent to `siteio sites deploy`, which falls back to one request on older agents), so a proxy that caps request bodies (Cloudflare: 100 MB) does not block it. `SITEIO_MAX_UPLOAD_SIZE` still caps the total; unfinished uploads expire after an hour (`<dataDir>/uploads/`)
 - **Two modes**: CLI client talks to a remote agent server
 
 ### Not Yet Supported
@@ -76,6 +77,7 @@ Optional:
 - `SITEIO_API_KEY` - API key (auto-generated if not set)
 - `SITEIO_DATA_DIR` - Data directory (default: `/data`)
 - `SITEIO_EMAIL` - Email for Let's Encrypt
+- `SITEIO_MAX_UPLOAD_SIZE` - Largest deploy archive accepted, e.g. `1GB` (default `50MB`); applies to the whole archive, also when it is uploaded in parts
 - `PAGERIO_URL` - [pagerio](https://pagerio.chuut.com) URL; when set, the agent pages it on every app/site deploy (success or failure), app restart and agent start. Can also be persisted with `siteio agent config set pagerUrl <url>` (env var wins; restart the agent after changing it)
 - `RANKING_URL` - ranking dashboard URL, separate from `PAGERIO_URL`; when set, the agent POSTs `{"user","version","url"}` (JSON) after every successful app/site deploy. Deploys with no known user are skipped (the endpoint requires one). Site version = version number; app version = short commit hash, else the image. Can also be persisted with `siteio agent config set rankingUrl <url>`
 - `ANALYTICS_URL` - traffic analytics endpoint, separate from `PAGERIO_URL` and `RANKING_URL`; when set, Traefik writes a JSON access log and the agent POSTs a batch of pageviews + per-site/app traffic counters every minute (format: `docs/superpowers/plans/2026-10-10-traffic-analytics-hook.md`). Best-effort: a failed batch is dropped. Can also be persisted with `siteio agent config set analyticsUrl <url>` (env var wins; restart the agent after changing it). Traefik's access log is `<dataDir>/traefik-logs/access.log`

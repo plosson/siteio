@@ -1,3 +1,4 @@
+import { createHash } from "crypto"
 import { getCliUser, loadConfig } from "../config/loader.ts"
 import { ApiError, ConfigError } from "../utils/errors.ts"
 import type {
@@ -15,6 +16,18 @@ async function toApiError(response: Response): Promise<ApiError> {
     if (text) return new ApiError(text, response.status)
   }
   return new ApiError(`API error: ${response.status}`, response.status)
+}
+
+// Deploy archives bigger than this go up in parts of this size, which the agent
+// reassembles: a proxy in front of it may cap request bodies (Cloudflare: 100 MB).
+export const UPLOAD_PART_SIZE = 32 * 1024 * 1024
+const PART_ATTEMPTS = 3
+
+export interface DeploySiteOptions {
+  expectedVersion?: number
+  // Called as bytes reach the agent (chunked uploads only).
+  onProgress?: (sentBytes: number, totalBytes: number) => void
+  partSize?: number // override UPLOAD_PART_SIZE (tests)
 }
 
 // Headers every CLI call to the agent carries: the key, and who is calling.
@@ -80,21 +93,82 @@ export class SiteioClient {
 
   // Sites API
 
-  async deploySite(
-    name: string,
-    zipData: Uint8Array,
-    opts?: { expectedVersion?: number }
-  ): Promise<SiteInfo> {
+  // Deploy a site archive. A large archive is sent in parts and reassembled by
+  // the agent; an agent too old for that gets the archive in one request.
+  async deploySite(name: string, zipData: Uint8Array, opts: DeploySiteOptions = {}): Promise<SiteInfo> {
+    const partSize = opts.partSize ?? UPLOAD_PART_SIZE
+    if (zipData.length > partSize) {
+      const info = await this.deploySiteInParts(name, zipData, partSize, opts)
+      if (info) return info
+    }
     const headers: Record<string, string> = {
       "Content-Type": "application/zip",
       "Content-Length": String(zipData.length),
-    }
-    if (opts?.expectedVersion !== undefined) {
-      headers["X-Expected-Version"] = String(opts.expectedVersion)
+      ...this.expectedVersionHeader(opts.expectedVersion),
     }
     const response = await this.request<ApiResponse<SiteInfo>>("POST", `/sites/${name}`, zipData, headers)
     if (!response.data) throw new ApiError("Invalid response from server")
     return response.data
+  }
+
+  // Chunked deploy. Returns null when the agent does not know the upload routes
+  // (older than this CLI), so the caller falls back to a single request.
+  private async deploySiteInParts(
+    name: string,
+    zipData: Uint8Array,
+    partSize: number,
+    opts: DeploySiteOptions
+  ): Promise<SiteInfo | null> {
+    const sha256 = createHash("sha256").update(zipData).digest("hex")
+    let opened: ApiResponse<{ uploadId: string; partSize: number; parts: number }>
+    try {
+      opened = await this.request("POST", `/sites/${name}/uploads`,
+        JSON.stringify({ size: zipData.length, partSize, sha256 }), { "Content-Type": "application/json" })
+    } catch (err) {
+      if (err instanceof ApiError && (err.statusCode === 404 || err.statusCode === 405)) return null
+      throw err
+    }
+    const uploadId = opened.data?.uploadId
+    if (!uploadId) throw new ApiError("Invalid response from server")
+    const base = `/sites/${name}/uploads/${uploadId}`
+
+    try {
+      const parts = Math.ceil(zipData.length / partSize)
+      for (let i = 0; i < parts; i++) {
+        const part = zipData.subarray(i * partSize, Math.min((i + 1) * partSize, zipData.length))
+        await this.putPart(`${base}/parts/${i}`, part)
+        opts.onProgress?.(Math.min((i + 1) * partSize, zipData.length), zipData.length)
+      }
+    } catch (err) {
+      await this.request("DELETE", base).catch(() => {}) // best effort: free the agent's disk now
+      throw err
+    }
+
+    const response = await this.request<ApiResponse<SiteInfo>>("POST", `${base}/deploy`, null,
+      this.expectedVersionHeader(opts.expectedVersion))
+    if (!response.data) throw new ApiError("Invalid response from server")
+    return response.data
+  }
+
+  // One part, retried on network errors and 5xx answers (a 4xx is final).
+  private async putPart(path: string, part: Uint8Array): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.request("PUT", path, part, {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(part.length),
+        })
+        return
+      } catch (err) {
+        const retriable = !(err instanceof ApiError) || (err.statusCode !== undefined && err.statusCode >= 500)
+        if (!retriable || attempt >= PART_ATTEMPTS) throw err
+        await new Promise((r) => setTimeout(r, 500 * attempt))
+      }
+    }
+  }
+
+  private expectedVersionHeader(expectedVersion?: number): Record<string, string> {
+    return expectedVersion === undefined ? {} : { "X-Expected-Version": String(expectedVersion) }
   }
 
   async listSites(): Promise<SiteInfo[]> {

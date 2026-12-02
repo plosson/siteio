@@ -43,6 +43,7 @@ import { errorResponse, jsonResponse } from "./http.ts"
 import { UserRoutes } from "./user-routes.ts"
 import { requestIp } from "./request-ip.ts"
 import { HOST_STATS_RANGES, HostStatsRecorder } from "./host-stats.ts"
+import { UploadStore, type UploadMeta } from "./upload-store.ts"
 import { TenantRegistry, assertValidNewName, newTenant, normalizeDomains, tenantServices, type Scope, type Caller } from "./tenants.ts"
 
 // In-site live editor tuning. The code lives 30 min; the derived cookie session
@@ -61,7 +62,7 @@ const EDIT_SESSION_COOKIE = "siteio_edit"
 // stay operator-only unless listed here (or in MEMBER_EXTRA_ROUTE, for
 // main-domain members).
 const TENANT_ROUTE =
-  /^\/(agent|sites|sites\/[a-z0-9-]+(\/(logs|admin|download|thumbnail|history|rollback|upgrade|domains|env|rename|stop|start|grants|grants\/grt_[a-z0-9]+))?)$/
+  /^\/(agent|sites|sites\/[a-z0-9-]+(\/(logs|admin|download|thumbnail|history|rollback|upgrade|domains|env|rename|stop|start|grants|grants\/grt_[a-z0-9]+|uploads|uploads\/upl_[a-f0-9]+|uploads\/upl_[a-f0-9]+\/(deploy|parts\/[0-9]+)))?)$/
 
 // The app routes a tenant allowed to run apps (Tenant.apps) may reach.
 const TENANT_APP_ROUTE = /^\/apps(\/[a-z0-9-]+(\/(deploy|stop|start|restart|logs|status|thumbnail))?)?$/
@@ -214,6 +215,8 @@ export class AgentServer {
   private analytics: AnalyticsPump | null = null
   // CPU, memory, disk and load of this server, sampled once a minute.
   private hostStats: HostStatsRecorder
+  // Deploy archives received in parts (chunked upload), reassembled before deploying.
+  private uploads: UploadStore
 
   constructor(
     config: AgentConfig,
@@ -229,6 +232,7 @@ export class AgentServer {
     this.users = new UserStore(config.dataDir)
     this.userRoutes = new UserRoutes(this.users, this.tenants)
     this.staging = new StagingStore(config.dataDir)
+    this.uploads = new UploadStore(config.dataDir)
     this.chats = new ChatStore(config.dataDir)
     this.oauth = new OAuthStore(config.dataDir)
     this.docker = runtime ?? new DockerManager(config.dataDir)
@@ -596,6 +600,15 @@ export class AgentServer {
       if (req.method === "POST") return this.handleDeploySite(siteName, req, scope)
       if (req.method === "GET") return this.handleGetSite(siteName, scope, true)
       if (req.method === "DELETE") return this.handleDeleteSite(siteName)
+    }
+
+    // Chunked deploy upload: POST /sites/:name/uploads opens it, PUT
+    // .../uploads/:id/parts/:n sends each part, POST .../uploads/:id/deploy
+    // reassembles and deploys, DELETE .../uploads/:id abandons it.
+    const uploadRoute = this.matchUploadRoute(path)
+    if (uploadRoute) {
+      const siteName = k(uploadRoute.site)
+      return this.handleUploadRoute(uploadRoute, req, siteName, undefined, (zip) => this.deploySiteZip(siteName, zip, req, scope))
     }
 
     // GET /sites/:name/logs
@@ -2141,6 +2154,12 @@ export class AgentServer {
     if (zipData.length > this.config.maxUploadSize) {
       return this.error("Upload too large", 413)
     }
+    return this.deploySiteZip(name, zipData, req, scope)
+  }
+
+  // Deploy an uploaded site archive (one request or reassembled parts). `req`
+  // carries the caller and the optional X-Expected-Version header.
+  private async deploySiteZip(name: string, zipData: Uint8Array, req: Request, scope: Scope): Promise<Response> {
     // Entry count and declared expanded size, from the central directory only.
     const zipProblem = this.zipError(() => checkZipDeclared(zipData, this.zipLimits))
     if (zipProblem) return zipProblem
@@ -2275,6 +2294,12 @@ export class AgentServer {
       return notAllowed()
     }
 
+    const uploadRoute = this.matchUploadRoute(path)
+    if (uploadRoute) {
+      if (!isOwn(uploadRoute.site)) return this.error("This share code is not valid for that site", 403)
+      return this.handleUploadRoute(uploadRoute, req, grant.site, grant.id, (zip) => this.scopedDeployZip(grant, zip, req, scope))
+    }
+
     const downloadMatch = path.match(/^\/sites\/([a-z0-9-]+)\/download$/)
     if (downloadMatch) {
       if (!isOwn(downloadMatch[1]!)) return this.error("This share code is not valid for that site", 403)
@@ -2316,6 +2341,95 @@ export class AgentServer {
   // Optimistic concurrency control: a deploy carrying X-Expected-Version is
   // rejected if someone else deployed since that version, instead of
   // silently overwriting their changes. Returns the 409, or null to proceed.
+  // Parse a chunked-upload path: /sites/:name/uploads[/:id[/deploy|/parts/:n]].
+  private matchUploadRoute(path: string): { site: string; id?: string; action?: "deploy" | "part"; index?: number } | null {
+    const m = path.match(/^\/sites\/([a-z0-9-]+)\/uploads(?:\/(upl_[a-f0-9]+)(?:\/(deploy)|\/parts\/([0-9]+))?)?$/)
+    if (!m) return null
+    return {
+      site: m[1]!,
+      ...(m[2] ? { id: m[2] } : {}),
+      ...(m[3] ? { action: "deploy" as const } : m[4] !== undefined ? { action: "part" as const, index: Number(m[4]) } : {}),
+    }
+  }
+
+  // Chunked upload of a deploy archive, for a proxy that caps request bodies.
+  // Uploads are bound to the site key and, for share codes, to the grant.
+  private async handleUploadRoute(
+    route: { site: string; id?: string; action?: "deploy" | "part"; index?: number },
+    req: Request,
+    siteKey: string,
+    grantId: string | undefined,
+    deploy: (zipData: Uint8Array) => Promise<Response>
+  ): Promise<Response> {
+    // POST /sites/:name/uploads {size, partSize, sha256?} - open an upload
+    if (!route.id) {
+      if (req.method !== "POST") return this.error("Method not allowed", 405)
+      let body: { size?: unknown; partSize?: unknown; sha256?: unknown }
+      try {
+        body = (await req.json()) as typeof body
+      } catch {
+        return this.error("Expected a JSON body {size, partSize, sha256}", 400)
+      }
+      const size = Number(body.size)
+      if (Number.isFinite(size) && size > this.config.maxUploadSize) {
+        const mb = (n: number) => `${Math.round(n / 1024 / 1024)} MB`
+        return this.error(`Upload too large: ${mb(size)} is over this server's ${mb(this.config.maxUploadSize)} limit (SITEIO_MAX_UPLOAD_SIZE)`, 413)
+      }
+      try {
+        const meta = this.uploads.create({
+          site: siteKey,
+          ...(grantId ? { grant: grantId } : {}),
+          size,
+          partSize: Number(body.partSize),
+          ...(typeof body.sha256 === "string" ? { sha256: body.sha256 } : {}),
+        })
+        return this.json({ uploadId: meta.id, partSize: meta.partSize, parts: meta.parts })
+      } catch (err) {
+        if (err instanceof ValidationError) return this.error(err.message, 400)
+        throw err
+      }
+    }
+
+    const meta: UploadMeta | null = this.uploads.get(route.id)
+    if (!meta || meta.site !== siteKey || meta.grant !== grantId) return this.error("Upload not found", 404)
+
+    // DELETE /sites/:name/uploads/:id - abandon it
+    if (!route.action) {
+      if (req.method !== "DELETE") return this.error("Method not allowed", 405)
+      this.uploads.remove(meta.id)
+      return this.json({ removed: true })
+    }
+
+    // PUT /sites/:name/uploads/:id/parts/:n - one part (raw bytes)
+    if (route.action === "part") {
+      if (req.method !== "PUT") return this.error("Method not allowed", 405)
+      const data = new Uint8Array(await req.arrayBuffer())
+      try {
+        this.uploads.putPart(meta, route.index!, data)
+      } catch (err) {
+        if (err instanceof ValidationError) return this.error(err.message, 400)
+        throw err
+      }
+      return this.json({ received: route.index, bytes: data.length })
+    }
+
+    // POST /sites/:name/uploads/:id/deploy - reassemble, then the normal deploy
+    if (req.method !== "POST") return this.error("Method not allowed", 405)
+    let zipData: Uint8Array
+    try {
+      zipData = this.uploads.assemble(meta)
+    } catch (err) {
+      if (err instanceof ValidationError) return this.error(err.message, 400)
+      throw err
+    }
+    try {
+      return await deploy(zipData)
+    } finally {
+      // Whatever the outcome, the parts are no longer needed: a retry re-uploads.
+      this.uploads.remove(meta.id)
+    }
+  }
+
   private checkExpectedVersion(req: Request, site: Site | null): Response | null {
     const expectedVersionHeader = req.headers.get("X-Expected-Version")
     if (expectedVersionHeader === null) return null
@@ -2350,18 +2464,23 @@ export class AgentServer {
   }
 
   private async handleScopedDeploy(grant: ShareGrant, req: Request, scope: Scope): Promise<Response> {
+    const contentType = req.headers.get("Content-Type") || ""
+    if (!contentType.includes("application/zip")) return this.error("Expected application/zip body", 400)
+    const zipData = new Uint8Array(await req.arrayBuffer())
+    if (zipData.length === 0) return this.error("Empty upload", 400)
+    if (zipData.length > this.config.maxUploadSize) return this.error("Upload too large", 413)
+    return this.scopedDeployZip(grant, zipData, req, scope)
+  }
+
+  // Deploy an archive through a share code (one request or reassembled parts):
+  // merged with the site's current code according to the grant.
+  private async scopedDeployZip(grant: ShareGrant, zipData: Uint8Array, req: Request, scope: Scope): Promise<Response> {
     const name = grant.site
     const site = this.storage.get(name)
     if (!site) return this.error("Site not found", 404)
     if (site.status === "stopped") return this.stoppedError("site", name, scope)
     const conflict = this.checkExpectedVersion(req, site)
     if (conflict) return conflict
-
-    const contentType = req.headers.get("Content-Type") || ""
-    if (!contentType.includes("application/zip")) return this.error("Expected application/zip body", 400)
-    const zipData = new Uint8Array(await req.arrayBuffer())
-    if (zipData.length === 0) return this.error("Empty upload", 400)
-    if (zipData.length > this.config.maxUploadSize) return this.error("Upload too large", 413)
     if (!this.docker.isAvailable()) return this.error("Docker is not available", 500)
 
     let unzipped: Record<string, Uint8Array>
