@@ -213,7 +213,10 @@ export async function sitesDeployCommand(folder: string | undefined, options: Si
       conflict = { client, name, folder: folderPath ?? ".", expectedVersion }
     }
 
-    const info = await client.deploySite(name, zipData, { expectedVersion })
+    const info = await client.deploySite(name, zipData, {
+      expectedVersion,
+      onProgress: (sent, total) => { spinner.text = `Uploading ${formatBytes(sent)} / ${formatBytes(total)}` },
+    })
     spinner.succeed("Deployed")
 
     // Save version to local config for future concurrency checks
